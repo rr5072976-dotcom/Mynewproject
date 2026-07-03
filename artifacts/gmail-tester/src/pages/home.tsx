@@ -7,7 +7,7 @@ import {
   useLogout,
   useGetTokenInfo,
   useTestConnection,
-  useSendEmail,
+
   getGetAuthStatusQueryKey,
   getStartAuthQueryKey,
   getGetTokenInfoQueryKey,
@@ -129,33 +129,6 @@ function randomAmount(): string {
 }
 
 
-/**
- * Sends the HTML to the server which converts it to PDF using pdfkit (pure JS,
- * no canvas, no headless browser). Returns the raw base64 PDF string.
- */
-async function generatePdfBase64(html: string): Promise<string> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30_000);
-  try {
-    const resp = await fetch("/api/gmail/generate-pdf", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ html }),
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      const err = (await resp.json().catch(() => ({}))) as { error?: string };
-      throw new Error(err.error ?? `PDF generation failed (HTTP ${resp.status})`);
-    }
-    const data = (await resp.json()) as { success: boolean; base64?: string; error?: string };
-    if (!data.success || !data.base64) {
-      throw new Error(data.error ?? "Server returned empty PDF");
-    }
-    return data.base64;
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 export function Home() {
   const { toast } = useToast();
@@ -539,16 +512,19 @@ export function Home() {
   };
 
   // ---------------------------------------------------------------------
-  // Send
+  // Campaign — two-stage: prepare all PDFs, then send all emails
   // ---------------------------------------------------------------------
-  const sendEmail = useSendEmail();
-  const [isSending, setIsSending] = useState(false);
-  const [sendStatus, setSendStatus] = useState<string | null>(null);
-  const [currentBodyInfo, setCurrentBodyInfo] = useState<{ lineNum: number; total: number; preview: string } | null>(null);
-  const [sendProgress, setSendProgress] = useState<{ sent: number; failed: number; total: number } | null>(null);
+  type CampaignStage = "idle" | "preparing" | "sending" | "done";
+  const [campaignStage, setCampaignStage] = useState<CampaignStage>("idle");
+  const [prepProgress, setPrepProgress] = useState<{ done: number; failed: number; total: number } | null>(null);
+  const [sendProgress, setSendProgress] = useState<{ done: number; failed: number; total: number } | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
   const recipients = parseRecipients(compose.to);
 
-  const handleSendAll = async () => {
+  // Clean up SSE on unmount
+  useEffect(() => () => { eventSourceRef.current?.close(); }, []);
+
+  const handleStartCampaign = async () => {
     if (!authEmail) {
       toast({ title: "Sign in first", variant: "destructive" });
       return;
@@ -558,113 +534,95 @@ export function Home() {
       return;
     }
 
-    setIsSending(true);
-    setSendProgress({ sent: 0, failed: 0, total: recipients.length });
-    const originalBody = compose.body;
-    appendLogs([
-      { level: "info", message: `Starting bulk send to ${recipients.length} recipient(s)...`, timestamp: new Date().toISOString() },
-    ]);
+    const parsedRecipients = recipients.map((raw) => {
+      const { name, email } = parseRecipientEntry(raw);
+      return { email, name };
+    });
 
     const bodyLines = bodyLinesByWorkspace[activeWorkspaceId] ?? null;
 
-    let successCount = 0;
-    let lineIndex = 0;
-    let recipientNum = 0;
-    for (const raw of recipients) {
-      recipientNum++;
-      const { name, email } = parseRecipientEntry(raw);
-      const vars: Record<string, string> = {
-        EMAIL: email,
-        NAME: name ?? capitalize(email.split("@")[0] ?? ""),
-        INVOICE: randomInvoice(),
-        NUMBER: randomNumberTag(),
-        AMOUNT: randomAmount(),
+    setCampaignStage("preparing");
+    setPrepProgress({ done: 0, failed: 0, total: recipients.length });
+    setSendProgress({ done: 0, failed: 0, total: recipients.length });
+
+    try {
+      const res = await fetch("/api/gmail/campaign/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId,
+          from: authEmail,
+          senderDisplayName: compose.senderDisplayName || undefined,
+          subject: compose.subject,
+          body: compose.body,
+          bodyLines: bodyLines ?? undefined,
+          perRecipientBody: Object.keys(perRecipientBody).length > 0 ? perRecipientBody : undefined,
+          pdfHtml: compose.pdfHtml || undefined,
+          recipients: parsedRecipients,
+        }),
+      });
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error((err as { error?: string }).error ?? `HTTP ${res.status}`);
+      }
+
+      const { campaignId } = (await res.json()) as { campaignId: string };
+
+      // Close any stale SSE connection before opening a new one
+      eventSourceRef.current?.close();
+
+      const es = new EventSource(`/api/gmail/campaign/${campaignId}/stream`);
+      eventSourceRef.current = es;
+
+      es.onmessage = (e) => {
+        const event = JSON.parse(e.data as string) as Record<string, unknown>;
+        switch (event.type) {
+          case "state":
+            setCampaignStage(event.stage as CampaignStage);
+            setPrepProgress({ done: Number(event.prepDone), failed: Number(event.prepFailed), total: Number(event.total) });
+            setSendProgress({ done: Number(event.sendDone), failed: Number(event.sendFailed), total: Number(event.total) });
+            break;
+          case "stage":
+            setCampaignStage(event.stage as CampaignStage);
+            break;
+          case "prep_progress":
+            setPrepProgress({ done: Number(event.done), failed: Number(event.failed), total: Number(event.total) });
+            break;
+          case "send_progress":
+            setSendProgress({ done: Number(event.done), failed: Number(event.failed), total: Number(event.total) });
+            break;
+          case "log":
+            appendLogs([{ level: event.level as LogEntry["level"], message: event.message as string, timestamp: event.timestamp as string }]);
+            break;
+          case "done": {
+            setCampaignStage("done");
+            es.close();
+            const sd = Number(event.sendDone);
+            const tot = Number(event.total);
+            toast({
+              title: `Campaign complete — ${sd} / ${tot} sent`,
+              variant: sd === tot ? "default" : "destructive",
+            });
+            break;
+          }
+        }
       };
 
-      const subject = applyTags(compose.subject, vars);
-      const bodyOverride = perRecipientBody[email.toLowerCase()];
-      const usingLine = !bodyOverride && bodyLines ? lineIndex % bodyLines.length : null;
-      const cycledBody = bodyLines ? bodyLines[lineIndex % bodyLines.length] : compose.body;
-      const body = applyTags(bodyOverride ?? cycledBody, vars);
-      if (!bodyOverride && bodyLines) lineIndex++;
-
-      // Mirror the active body line into the textarea so the user can see it change
-      if (bodyLines && !bodyOverride) {
-        updateCompose("body", cycledBody);
-      }
-      const displayName = applyTags(compose.senderDisplayName, vars);
-
-      const lineDescriptor = bodyOverride
-        ? "custom per-recipient body"
-        : usingLine !== null && bodyLines
-          ? `body line ${usingLine + 1} of ${bodyLines.length}`
-          : "the default body";
-      setSendStatus(`Sending ${recipientNum}/${recipients.length} to ${email} — using ${lineDescriptor}`);
-      if (!bodyOverride && usingLine !== null && bodyLines) {
-        setCurrentBodyInfo({
-          lineNum: usingLine + 1,
-          total: bodyLines.length,
-          preview: cycledBody.slice(0, 120).replace(/\n/g, " "),
+      es.onerror = () => {
+        // SSE may briefly drop and reconnect; only flag if campaign isn't done
+        setCampaignStage((s) => {
+          if (s !== "done") {
+            appendLogs([{ level: "warning", message: "Live connection interrupted — reconnecting…", timestamp: new Date().toISOString() }]);
+          }
+          return s;
         });
-      } else {
-        setCurrentBodyInfo(null);
-      }
-      appendLogs([
-        {
-          level: "info",
-          message: `[${recipientNum}/${recipients.length}] ${email} → using ${lineDescriptor}`,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
-
-      let attachmentBase64: string | undefined;
-      if (compose.pdfHtml.trim()) {
-        try {
-          const html = applyTags(compose.pdfHtml, vars);
-          attachmentBase64 = await generatePdfBase64(html);
-        } catch (e) {
-          appendLogs([
-            { level: "error", message: `PDF generation failed for ${email}: ${(e as Error).message}`, timestamp: new Date().toISOString() },
-          ]);
-        }
-      }
-
-      try {
-        const res = await sendEmail.mutateAsync({
-          data: {
-            workspaceId,
-            from: authEmail,
-            displayName: displayName || undefined,
-            to: email,
-            subject,
-            body,
-            attachmentBase64,
-            attachmentFilename: attachmentBase64 ? "document.pdf" : undefined,
-          },
-        });
-        appendLogs(res.logs);
-        if (res.success) {
-          successCount++;
-          setSendProgress((p) => p ? { ...p, sent: p.sent + 1 } : p);
-        } else {
-          setSendProgress((p) => p ? { ...p, failed: p.failed + 1 } : p);
-        }
-      } catch (err) {
-        appendLogs(extractLogs(err));
-        setSendProgress((p) => p ? { ...p, failed: p.failed + 1 } : p);
-      }
-    }
-
-    setIsSending(false);
-    setCurrentBodyInfo(null);
-    // Restore the body textarea to whatever was there before the batch
-    updateCompose("body", originalBody);
-    toast({
-      title: `Sent ${successCount}/${recipients.length} email(s)`,
-      variant: successCount === recipients.length ? "default" : "destructive",
-    });
-    if (successCount === recipients.length) {
-      updateCompose("to", "");
+      };
+    } catch (err) {
+      const msg = (err as Error).message;
+      appendLogs([{ level: "error", message: `Failed to start campaign: ${msg}`, timestamp: new Date().toISOString() }]);
+      toast({ title: "Failed to start campaign", description: msg, variant: "destructive" });
+      setCampaignStage("idle");
     }
   };
 
@@ -986,19 +944,6 @@ export function Home() {
                       Clear
                     </button>
                   </div>
-                  {isSending && currentBodyInfo && (
-                    <div className="rounded-md border border-primary/30 bg-primary/5 px-3 py-2 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="inline-block w-2 h-2 rounded-full bg-primary animate-pulse" />
-                        <span className="text-[11px] font-semibold text-primary">
-                          Now sending — Body line {currentBodyInfo.lineNum} of {currentBodyInfo.total}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-muted-foreground truncate">
-                        {currentBodyInfo.preview}{currentBodyInfo.preview.length === 120 ? "…" : ""}
-                      </p>
-                    </div>
-                  )}
                 </div>
               )}
               <p className="text-[11px] text-muted-foreground">
@@ -1046,61 +991,93 @@ export function Home() {
               />
             </div>
 
-            {sendProgress && (
-              <div className="rounded-md border border-border bg-muted/40 px-3 py-2.5 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-foreground">
-                    {isSending ? "Sending…" : "Batch complete"}
-                  </span>
-                  <span className="tabular-nums text-muted-foreground">
-                    {sendProgress.sent + sendProgress.failed} / {sendProgress.total}
-                  </span>
-                </div>
-                <div className="w-full h-2 rounded-full bg-border overflow-hidden flex">
-                  {sendProgress.sent > 0 && (
-                    <div
-                      className="h-full bg-green-500 transition-all duration-300"
-                      style={{ width: `${(sendProgress.sent / sendProgress.total) * 100}%` }}
-                    />
+            {campaignStage !== "idle" && (
+              <div className="rounded-md border border-border bg-muted/40 px-3 py-3 space-y-3">
+                {/* Stage label */}
+                <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+                  {campaignStage === "preparing" && (
+                    <><span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse shrink-0" />Preparing Attachments…</>
                   )}
-                  {sendProgress.failed > 0 && (
-                    <div
-                      className="h-full bg-destructive transition-all duration-300"
-                      style={{ width: `${(sendProgress.failed / sendProgress.total) * 100}%` }}
-                    />
+                  {campaignStage === "sending" && (
+                    <><span className="w-2 h-2 rounded-full bg-primary animate-pulse shrink-0" />Attachments Ready — Sending…</>
+                  )}
+                  {campaignStage === "done" && (
+                    <><span className="w-2 h-2 rounded-full bg-green-500 shrink-0" />Completed</>
                   )}
                 </div>
-                <div className="flex items-center gap-4 text-[11px]">
-                  <span className="flex items-center gap-1.5 text-green-500">
-                    <span className="w-2 h-2 rounded-full bg-green-500 inline-block" />
-                    {sendProgress.sent} sent
-                  </span>
-                  {sendProgress.failed > 0 && (
-                    <span className="flex items-center gap-1.5 text-destructive">
-                      <span className="w-2 h-2 rounded-full bg-destructive inline-block" />
-                      {sendProgress.failed} failed
+
+                {/* Attachment Preparation bar */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-muted-foreground font-medium">Attachment Preparation</span>
+                    <span className="tabular-nums text-muted-foreground">
+                      Preparing {prepProgress?.done ?? 0} / {prepProgress?.total ?? 0}
+                      {(prepProgress?.failed ?? 0) > 0 && ` · ${prepProgress!.failed} failed`}
                     </span>
-                  )}
-                  <span className="text-muted-foreground ml-auto">
-                    {sendProgress.total - sendProgress.sent - sendProgress.failed} remaining
-                  </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-border overflow-hidden flex">
+                    {(prepProgress?.done ?? 0) > 0 && (
+                      <div
+                        className="h-full bg-blue-500 transition-all duration-300"
+                        style={{ width: `${((prepProgress!.done) / prepProgress!.total) * 100}%` }}
+                      />
+                    )}
+                    {(prepProgress?.failed ?? 0) > 0 && (
+                      <div
+                        className="h-full bg-destructive transition-all duration-300"
+                        style={{ width: `${(prepProgress!.failed / prepProgress!.total) * 100}%` }}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {/* Email Sending bar */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-muted-foreground font-medium">Email Sending</span>
+                    <span className="tabular-nums text-muted-foreground">
+                      Sent {sendProgress?.done ?? 0} / {sendProgress?.total ?? 0}
+                      {(sendProgress?.failed ?? 0) > 0 && ` · ${sendProgress!.failed} failed`}
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-border overflow-hidden flex">
+                    {(sendProgress?.done ?? 0) > 0 && (
+                      <div
+                        className="h-full bg-green-500 transition-all duration-300"
+                        style={{ width: `${(sendProgress!.done / sendProgress!.total) * 100}%` }}
+                      />
+                    )}
+                    {(sendProgress?.failed ?? 0) > 0 && (
+                      <div
+                        className="h-full bg-destructive transition-all duration-300"
+                        style={{ width: `${(sendProgress!.failed / sendProgress!.total) * 100}%` }}
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
             )}
 
             <div className="flex items-center justify-between pt-1">
               <p className="text-[11px] text-muted-foreground">
-                {isSending && sendProgress
-                  ? `${sendProgress.sent + sendProgress.failed} of ${sendProgress.total} sent`
+                {campaignStage === "preparing" && prepProgress
+                  ? `Preparing attachment ${prepProgress.done + prepProgress.failed} of ${prepProgress.total}`
+                  : campaignStage === "sending" && sendProgress
+                  ? `Sending ${sendProgress.done + sendProgress.failed} of ${sendProgress.total}`
                   : recipients.length === 0
                   ? "Enter recipients above"
                   : `${recipients.length} recipient(s) ready`}
               </p>
-              <Button onClick={handleSendAll} disabled={!isAuth || isSending || recipients.length === 0}>
+              <Button
+                onClick={handleStartCampaign}
+                disabled={!isAuth || campaignStage === "preparing" || campaignStage === "sending" || recipients.length === 0}
+              >
                 <Send className="w-4 h-4 mr-2" />
-                {isSending && sendProgress
-                  ? `Sending ${sendProgress.sent + sendProgress.failed} / ${sendProgress.total}`
-                  : "Send"}
+                {campaignStage === "preparing" && prepProgress
+                  ? `Preparing ${prepProgress.done + prepProgress.failed} / ${prepProgress.total}`
+                  : campaignStage === "sending" && sendProgress
+                  ? `Sending ${sendProgress.done + sendProgress.failed} / ${sendProgress.total}`
+                  : "Start Sending"}
               </Button>
             </div>
           </div>

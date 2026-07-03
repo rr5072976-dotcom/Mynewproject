@@ -13,7 +13,9 @@ import { google } from "googleapis";
 import fs from "fs";
 import path from "path";
 import { execSync } from "child_process";
-import puppeteer, { type Browser } from "puppeteer";
+import puppeteer, { type Browser, type Page } from "puppeteer";
+import { randomUUID } from "crypto";
+import os from "os";
 
 const router: Router = Router();
 
@@ -62,6 +64,7 @@ async function getBrowser(): Promise<Browser> {
     browser.on("disconnected", () => {
       _browser = null;
       _browserLaunching = null;
+      _clearPagePool();
     });
     const version = await browser.version();
     console.log(`[puppeteer] Browser launched — ${version} at ${executablePath}`);
@@ -71,6 +74,85 @@ async function getBrowser(): Promise<Browser> {
   })();
 
   return _browserLaunching;
+}
+
+// ---------------------------------------------------------------------------
+// Page pool — reuse browser pages across PDF generation calls
+// ---------------------------------------------------------------------------
+
+const PAGE_POOL_MAX = 2;
+const _idlePages: Page[] = [];
+let _activePageCount = 0;
+const _pageWaiters: Array<(page: Page) => void> = [];
+
+/** Discard all pooled pages when the browser restarts. */
+function _clearPagePool(): void {
+  for (const p of _idlePages) p.close().catch(() => {});
+  _idlePages.length = 0;
+  _activePageCount = 0;
+  _pageWaiters.length = 0;
+}
+
+async function _setupPage(page: Page): Promise<void> {
+  await page.setRequestInterception(true);
+  page.on("request", (req) => {
+    const t = req.resourceType();
+    if (["document", "stylesheet", "font", "image", "script"].includes(t)) req.continue();
+    else req.abort();
+  });
+}
+
+/** Acquire a pooled page, creating one if capacity allows, or queuing until one is free. */
+async function acquirePage(): Promise<Page> {
+  if (_idlePages.length > 0) {
+    _activePageCount++;
+    return _idlePages.shift()!;
+  }
+  const browser = await getBrowser();
+  if (_activePageCount < PAGE_POOL_MAX) {
+    _activePageCount++;
+    const page = await browser.newPage();
+    await _setupPage(page);
+    return page;
+  }
+  return new Promise<Page>((resolve) => {
+    _pageWaiters.push((page) => { _activePageCount++; resolve(page); });
+  });
+}
+
+/** Return a page to the pool (or hand it directly to the next waiter). */
+function releasePage(page: Page): void {
+  _activePageCount = Math.max(0, _activePageCount - 1);
+  if (_pageWaiters.length > 0) {
+    const waiter = _pageWaiters.shift()!;
+    _activePageCount++;
+    waiter(page);
+  } else {
+    _idlePages.push(page);
+  }
+}
+
+/**
+ * Render HTML → PDF using a pooled page.
+ * Returns the PDF buffer plus individual timing measurements.
+ */
+async function renderHtmlToPdf(html: string): Promise<{ pdfBuffer: Buffer; htmlRenderMs: number; pdfMs: number }> {
+  const page = await acquirePage();
+  try {
+    const t0 = Date.now();
+    await page.setContent(html, { waitUntil: "domcontentloaded", timeout: 20_000 });
+    const htmlRenderMs = Date.now() - t0;
+    const t1 = Date.now();
+    const raw = await page.pdf({
+      format: "A4",
+      printBackground: true,
+      margin: { top: "15mm", bottom: "15mm", left: "15mm", right: "15mm" },
+    });
+    const pdfMs = Date.now() - t1;
+    return { pdfBuffer: Buffer.from(raw), htmlRenderMs, pdfMs };
+  } finally {
+    releasePage(page);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -792,13 +874,11 @@ router.post("/send", async (req: Request, res: Response) => {
 /**
  * POST /api/gmail/generate-pdf
  * Converts an HTML string to a pixel-perfect PDF using Puppeteer + Chromium.
- * The browser renders the HTML exactly as Chrome would — tables, CSS, colors,
- * fonts, images, SVGs all preserved. Browser instance is reused for performance.
+ * Uses the shared page pool so the browser is never restarted between calls.
  */
 router.post("/generate-pdf", async (req: Request, res: Response) => {
   const logs: LogEntry[] = [];
   const t0 = Date.now();
-  let page: Awaited<ReturnType<Browser["newPage"]>> | null = null;
   try {
     const { html } = req.body as { html?: string };
     if (!html || !html.trim()) {
@@ -809,45 +889,410 @@ router.post("/generate-pdf", async (req: Request, res: Response) => {
 
     logs.push(log("info", `Generating PDF from HTML (${html.length} chars) via Chromium...`));
 
-    const browser = await getBrowser();
-    logs.push(log("info", "Browser ready"));
+    const { pdfBuffer, htmlRenderMs, pdfMs } = await renderHtmlToPdf(html);
 
-    page = await browser.newPage();
-
-    // Block non-essential network requests for speed (external fonts OK)
-    await page.setRequestInterception(true);
-    page.on("request", (interceptedReq) => {
-      const type = interceptedReq.resourceType();
-      // Allow document, stylesheet, font, image, script — block analytics/ads
-      if (["document", "stylesheet", "font", "image", "script"].includes(type)) {
-        interceptedReq.continue();
-      } else {
-        interceptedReq.abort();
-      }
-    });
-
-    await page.setContent(html, { waitUntil: "domcontentloaded", timeout: 20_000 });
-    logs.push(log("info", "HTML rendered, generating PDF..."));
-
-    const pdfBuffer = await page.pdf({
-      format: "A4",
-      printBackground: true,
-      margin: { top: "15mm", bottom: "15mm", left: "15mm", right: "15mm" },
-    });
-
-    const base64 = Buffer.from(pdfBuffer).toString("base64");
+    const base64 = pdfBuffer.toString("base64");
     const elapsed = Date.now() - t0;
-    logs.push(log("success", `PDF generated — ${pdfBuffer.length} bytes in ${elapsed}ms`));
+    logs.push(log("info", `HTML rendered in ${htmlRenderMs}ms, PDF in ${pdfMs}ms`));
+    logs.push(log("success", `PDF generated — ${pdfBuffer.length} bytes in ${elapsed}ms total`));
     res.json({ success: true, base64, logs });
   } catch (err) {
     const e = err as Error;
     logs.push(log("error", `PDF generation failed: ${e.message}`));
     res.status(500).json({ success: false, error: e.message, logs });
-  } finally {
-    if (page && !page.isClosed()) {
-      await page.close().catch(() => { /* ignore */ });
-    }
   }
+});
+
+// ---------------------------------------------------------------------------
+// Campaign system — Stage 1: prepare all PDFs, Stage 2: send all emails
+// ---------------------------------------------------------------------------
+
+// ── Tag helpers (server-side equivalents of the frontend functions) ──────────
+
+function _randomInt(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+const _LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+function _randomInvoice(): string {
+  const d = (n: number) => String(_randomInt(0, Math.pow(10, n) - 1)).padStart(n, "0");
+  const l = Array.from({ length: 4 }, () => _LETTERS[_randomInt(0, 25)]).join("");
+  return `${d(5)}-${l}-${d(4)}`;
+}
+function _randomNumberTag(): string {
+  const len = _randomInt(12, 15);
+  return String(_randomInt(1, 9)) + Array.from({ length: len - 1 }, () => String(_randomInt(0, 9))).join("");
+}
+function _randomAmount(): string {
+  return `${_randomInt(200, 899)}.${String(_randomInt(0, 99)).padStart(2, "0")}`;
+}
+function _capitalize(s: string): string {
+  return s.length ? s[0].toUpperCase() + s.slice(1) : s;
+}
+function _applyTags(text: string, vars: Record<string, string>): string {
+  let out = text;
+  for (const [k, v] of Object.entries(vars)) out = out.split(`#${k}#`).join(v);
+  return out;
+}
+
+// ── Campaign types & in-memory store ─────────────────────────────────────────
+
+type CampaignStage = "preparing" | "sending" | "done";
+
+interface CampaignRecipient {
+  index: number;
+  email: string;
+  name: string;
+  vars: Record<string, string>;
+  resolvedBody: string;
+  resolvedSubject: string;
+  resolvedDisplayName: string;
+  pdfPath: string | null;
+  pdfStatus: "pending" | "done" | "failed";
+  sendStatus: "pending" | "sent" | "failed";
+  diag: { tagMs?: number; htmlRenderMs?: number; pdfMs?: number; sendMs?: number };
+}
+
+interface Campaign {
+  id: string;
+  workspaceId: string;
+  stage: CampaignStage;
+  recipients: CampaignRecipient[];
+  prepDone: number;
+  prepFailed: number;
+  sendDone: number;
+  sendFailed: number;
+  logs: LogEntry[];
+  sseListeners: Set<(chunk: string) => void>;
+  tmpDir: string;
+  pdfHtml: string;
+  from: string;
+}
+
+const _campaigns = new Map<string, Campaign>();
+
+function _ssePush(campaign: Campaign, event: Record<string, unknown>): void {
+  const chunk = `data: ${JSON.stringify(event)}\n\n`;
+  campaign.sseListeners.forEach((fn) => fn(chunk));
+}
+
+function _campaignLog(campaign: Campaign, level: LogLevel, message: string): void {
+  const entry = log(level, message);
+  campaign.logs.push(entry);
+  _ssePush(campaign, { type: "log", ...entry });
+}
+
+// ── Background campaign runner ────────────────────────────────────────────────
+
+const PDF_RETRY_MAX = 2;
+
+async function runCampaign(campaign: Campaign): Promise<void> {
+  const total = campaign.recipients.length;
+  const hasPdf = campaign.pdfHtml.trim().length > 0;
+
+  _campaignLog(campaign, "info", `Campaign started — ${total} recipient(s), PDF attachment: ${hasPdf ? "yes" : "no"}`);
+  _ssePush(campaign, { type: "stage", stage: "preparing", total });
+
+  // ── Stage 1: Prepare attachments ─────────────────────────────────────────
+  if (hasPdf) {
+    _campaignLog(campaign, "info", "Stage 1: Preparing attachments…");
+    const browserT0 = Date.now();
+    await getBrowser(); // warm up / ensure the browser is alive before the loop
+    _campaignLog(campaign, "info", `Browser ready in ${Date.now() - browserT0}ms`);
+
+    for (const recipient of campaign.recipients) {
+      let succeeded = false;
+      for (let attempt = 0; attempt <= PDF_RETRY_MAX; attempt++) {
+        try {
+          const tagT0 = Date.now();
+          const html = _applyTags(campaign.pdfHtml, recipient.vars);
+          recipient.diag.tagMs = Date.now() - tagT0;
+
+          const { pdfBuffer, htmlRenderMs, pdfMs } = await renderHtmlToPdf(html);
+          recipient.diag.htmlRenderMs = htmlRenderMs;
+          recipient.diag.pdfMs = pdfMs;
+
+          const pdfPath = path.join(campaign.tmpDir, `pdf-${recipient.index}.pdf`);
+          fs.writeFileSync(pdfPath, pdfBuffer);
+          recipient.pdfPath = pdfPath;
+          recipient.pdfStatus = "done";
+          succeeded = true;
+          break;
+        } catch (err) {
+          const msg = (err as Error).message;
+          if (attempt < PDF_RETRY_MAX) {
+            _campaignLog(campaign, "warning",
+              `[${recipient.index + 1}/${total}] PDF attempt ${attempt + 1} failed for ${recipient.email} — retrying… ${msg}`);
+          } else {
+            _campaignLog(campaign, "error",
+              `[${recipient.index + 1}/${total}] PDF permanently failed for ${recipient.email}: ${msg}`);
+            recipient.pdfStatus = "failed";
+            campaign.prepFailed++;
+          }
+        }
+      }
+      if (succeeded) {
+        campaign.prepDone++;
+        _campaignLog(campaign, "info",
+          `[${campaign.prepDone + campaign.prepFailed}/${total}] PDF ready: ${recipient.email} ` +
+          `(tag: ${recipient.diag.tagMs}ms, render: ${recipient.diag.htmlRenderMs}ms, pdf: ${recipient.diag.pdfMs}ms)`);
+      }
+      _ssePush(campaign, { type: "prep_progress", done: campaign.prepDone, failed: campaign.prepFailed, total });
+    }
+
+    _campaignLog(campaign, campaign.prepFailed === 0 ? "success" : "warning",
+      `Stage 1 complete — ${campaign.prepDone} PDFs ready, ${campaign.prepFailed} failed`);
+  } else {
+    // No PDF template — skip preparation stage instantly
+    campaign.prepDone = total;
+    for (const r of campaign.recipients) r.pdfStatus = "done";
+    _ssePush(campaign, { type: "prep_progress", done: total, failed: 0, total });
+    _campaignLog(campaign, "info", "No PDF attachment — skipping preparation stage");
+  }
+
+  // ── Stage 2: Send emails ──────────────────────────────────────────────────
+  campaign.stage = "sending";
+  _ssePush(campaign, { type: "stage", stage: "sending", total });
+  _campaignLog(campaign, "info", "Stage 2: Sending emails…");
+
+  const credentials = loadCredentials(campaign.workspaceId);
+  if (!credentials) throw new Error("No credentials found — upload credentials first");
+  const token = loadToken(campaign.workspaceId);
+  if (!token) throw new Error("Not authenticated — sign in with Google first");
+
+  const oauth2Client = createOAuth2Client(credentials);
+  oauth2Client.setCredentials(token as Parameters<typeof oauth2Client.setCredentials>[0]);
+  const gmailApi = google.gmail({ version: "v1", auth: oauth2Client });
+
+  for (const recipient of campaign.recipients) {
+    try {
+      let attachmentBase64: string | undefined;
+      if (hasPdf && recipient.pdfStatus === "done" && recipient.pdfPath) {
+        attachmentBase64 = fs.readFileSync(recipient.pdfPath).toString("base64");
+      }
+
+      const fromHeader = recipient.resolvedDisplayName
+        ? `"${recipient.resolvedDisplayName.replace(/"/g, "'")}" <${campaign.from}>`
+        : campaign.from;
+
+      let mime: string;
+      if (attachmentBase64) {
+        const boundary = `boundary_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+        const filename = "document.pdf";
+        const wrapped = attachmentBase64.match(/.{1,76}/g)?.join("\r\n") ?? attachmentBase64;
+        mime = [
+          "MIME-Version: 1.0",
+          `From: ${fromHeader}`,
+          `To: ${recipient.email}`,
+          `Subject: ${recipient.resolvedSubject}`,
+          `Content-Type: multipart/mixed; boundary="${boundary}"`,
+          "",
+          `--${boundary}`,
+          "Content-Type: text/plain; charset=utf-8",
+          "",
+          recipient.resolvedBody,
+          "",
+          `--${boundary}`,
+          `Content-Type: application/pdf; name="${filename}"`,
+          `Content-Disposition: attachment; filename="${filename}"`,
+          "Content-Transfer-Encoding: base64",
+          "",
+          wrapped,
+          "",
+          `--${boundary}--`,
+        ].join("\r\n");
+      } else {
+        mime = [
+          "MIME-Version: 1.0",
+          `From: ${fromHeader}`,
+          `To: ${recipient.email}`,
+          `Subject: ${recipient.resolvedSubject}`,
+          "Content-Type: text/plain; charset=utf-8",
+          "",
+          recipient.resolvedBody,
+        ].join("\r\n");
+      }
+
+      const raw = Buffer.from(mime).toString("base64")
+        .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+      const sendT0 = Date.now();
+      const response = await gmailApi.users.messages.send({ userId: "me", requestBody: { raw } });
+      recipient.diag.sendMs = Date.now() - sendT0;
+      recipient.sendStatus = "sent";
+      campaign.sendDone++;
+
+      _campaignLog(campaign, "success",
+        `[${campaign.sendDone + campaign.sendFailed}/${total}] Sent → ${recipient.email} ` +
+        `(${recipient.diag.sendMs}ms) ID: ${response.data.id}`);
+
+      // Delete temp PDF immediately after sending to free disk space
+      if (recipient.pdfPath && fs.existsSync(recipient.pdfPath)) {
+        fs.unlinkSync(recipient.pdfPath);
+        recipient.pdfPath = null;
+      }
+    } catch (err) {
+      recipient.sendStatus = "failed";
+      campaign.sendFailed++;
+      _campaignLog(campaign, "error",
+        `[${campaign.sendDone + campaign.sendFailed}/${total}] Failed → ${recipient.email}: ${(err as Error).message}`);
+    }
+    _ssePush(campaign, { type: "send_progress", done: campaign.sendDone, failed: campaign.sendFailed, total });
+  }
+
+  // ── Cleanup & completion ──────────────────────────────────────────────────
+  campaign.stage = "done";
+  try {
+    if (fs.existsSync(campaign.tmpDir)) fs.rmSync(campaign.tmpDir, { recursive: true, force: true });
+  } catch { /* ignore */ }
+
+  _campaignLog(campaign, campaign.sendFailed === 0 ? "success" : "warning",
+    `Campaign complete — sent: ${campaign.sendDone}, failed: ${campaign.sendFailed}, PDF errors: ${campaign.prepFailed}`);
+
+  _ssePush(campaign, {
+    type: "done",
+    sendDone: campaign.sendDone,
+    sendFailed: campaign.sendFailed,
+    prepFailed: campaign.prepFailed,
+    total,
+  });
+
+  // Evict from memory after 10 minutes
+  setTimeout(() => _campaigns.delete(campaign.id), 10 * 60 * 1000);
+}
+
+// ── Routes ────────────────────────────────────────────────────────────────────
+
+/**
+ * POST /api/gmail/campaign/start
+ * Validates the request, resolves all per-recipient tag values up-front,
+ * starts the background campaign job, and returns a campaignId.
+ */
+router.post("/campaign/start", async (req: Request, res: Response) => {
+  try {
+    const {
+      from,
+      senderDisplayName,
+      subject,
+      body: bodyTemplate,
+      bodyLines,
+      perRecipientBody,
+      pdfHtml,
+      recipients: rawRecipients,
+    } = req.body as {
+      from?: string;
+      senderDisplayName?: string;
+      subject?: string;
+      body?: string;
+      bodyLines?: string[];
+      perRecipientBody?: Record<string, string>;
+      pdfHtml?: string;
+      recipients?: Array<{ email: string; name?: string }>;
+    };
+
+    const workspaceId = getWorkspaceId(req);
+    if (!workspaceId) { res.status(400).json({ error: "workspaceId is required" }); return; }
+    if (!from?.trim()) { res.status(400).json({ error: "from is required" }); return; }
+    if (!subject?.trim()) { res.status(400).json({ error: "subject is required" }); return; }
+    if (!rawRecipients?.length) { res.status(400).json({ error: "recipients array is required" }); return; }
+
+    const id = randomUUID();
+    const tmpDir = path.join(os.tmpdir(), `campaign-${id}`);
+    if (pdfHtml?.trim()) fs.mkdirSync(tmpDir, { recursive: true });
+
+    // Resolve per-recipient data (vars + body/subject) once at start time
+    let lineIndex = 0;
+    const recipients: CampaignRecipient[] = rawRecipients.map((r, i) => {
+      const email = r.email.trim();
+      const name = r.name?.trim() || _capitalize(email.split("@")[0] ?? "User");
+      const vars: Record<string, string> = {
+        EMAIL: email,
+        NAME: name,
+        INVOICE: _randomInvoice(),
+        NUMBER: _randomNumberTag(),
+        AMOUNT: _randomAmount(),
+      };
+      const bodyOverride = (perRecipientBody ?? {})[email.toLowerCase()];
+      let baseBody = bodyTemplate ?? "";
+      if (!bodyOverride && bodyLines?.length) {
+        baseBody = bodyLines[lineIndex % bodyLines.length];
+        lineIndex++;
+      }
+      return {
+        index: i,
+        email,
+        name,
+        vars,
+        resolvedBody: _applyTags(bodyOverride ?? baseBody, vars),
+        resolvedSubject: _applyTags(subject, vars),
+        resolvedDisplayName: _applyTags(senderDisplayName ?? "", vars),
+        pdfPath: null,
+        pdfStatus: "pending" as const,
+        sendStatus: "pending" as const,
+        diag: {},
+      };
+    });
+
+    const campaign: Campaign = {
+      id, workspaceId, stage: "preparing", recipients,
+      prepDone: 0, prepFailed: 0, sendDone: 0, sendFailed: 0,
+      logs: [], sseListeners: new Set(), tmpDir, pdfHtml: pdfHtml ?? "", from,
+    };
+
+    _campaigns.set(id, campaign);
+
+    // Fire-and-forget — errors are surfaced through the SSE stream
+    runCampaign(campaign).catch((err: unknown) => {
+      const msg = (err as Error).message;
+      console.error(`[campaign ${id}] Fatal:`, msg);
+      _campaignLog(campaign, "error", `Fatal error: ${msg}`);
+      campaign.stage = "done";
+      _ssePush(campaign, {
+        type: "done", error: msg,
+        sendDone: campaign.sendDone, sendFailed: campaign.sendFailed,
+        prepFailed: campaign.prepFailed, total: campaign.recipients.length,
+      });
+    });
+
+    res.json({ campaignId: id });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+/**
+ * GET /api/gmail/campaign/:id/stream
+ * SSE stream — emits: state, stage, prep_progress, send_progress, log, done.
+ * Reconnecting clients receive the current state and last 30 log entries immediately.
+ */
+router.get("/campaign/:id/stream", (req: Request, res: Response) => {
+  const campaign = _campaigns.get(String(req.params.id));
+  if (!campaign) { res.status(404).json({ error: "Campaign not found" }); return; }
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+
+  // Emit current state so the client can hydrate immediately
+  res.write(`data: ${JSON.stringify({
+    type: "state",
+    stage: campaign.stage,
+    total: campaign.recipients.length,
+    prepDone: campaign.prepDone,
+    prepFailed: campaign.prepFailed,
+    sendDone: campaign.sendDone,
+    sendFailed: campaign.sendFailed,
+  })}\n\n`);
+
+  // Replay recent logs for late-joining clients
+  campaign.logs.slice(-30).forEach((entry) => {
+    res.write(`data: ${JSON.stringify({ type: "log", ...entry })}\n\n`);
+  });
+
+  const listener = (chunk: string) => res.write(chunk);
+  campaign.sseListeners.add(listener);
+  req.on("close", () => campaign.sseListeners.delete(listener));
 });
 
 export default router;
