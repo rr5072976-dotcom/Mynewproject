@@ -1,0 +1,91 @@
+Stage 1 - Prepare Attachments
+
+When the user clicks Start Sending, do NOT immediately begin sending emails.
+
+Instead, display:
+
+Preparing Attachments…
+
+During this stage:
+
+1. Initialize Chromium/Puppeteer only once.
+2. Load the HTML template once.
+3. Load fonts, CSS, images, and assets once.
+4. Create a reusable browser/page pool.
+5. For every recipient:
+    * Replace tags (for example #NAME#, #EMAIL#, etc.).
+    * Generate the personalized PDF.
+    * Store the generated PDF temporarily in a queue or temporary storage.
+6. Show live progress:
+    * Preparing attachment 1 of 1000
+    * Preparing attachment 250 of 1000
+    * Preparing attachment 1000 of 1000
+7. Automatically retry failed PDF generations without stopping the process.
+8. Do not start sending emails until all attachments have been prepared successfully or permanently marked as failed.
+
+Stage 2 - Send Emails
+
+After attachment preparation reaches 100%, display:
+
+Attachments Ready
+
+Then immediately begin sending emails.
+
+During this stage:
+
+1. Use the already-prepared PDFs.
+2. Do not regenerate PDFs while sending.
+3. The sender should only:
+    * Read the prepared attachment.
+    * Attach it.
+    * Send the email.
+4. Delete each temporary PDF after the email has been sent successfully to free disk space.
+5. Continue until every recipient has been processed.
+
+Browser Optimization
+
+* Launch Chromium only once.
+* Never launch a new browser for every recipient.
+* Reuse browser pages.
+* Restart the browser automatically only if it crashes.
+* Avoid unnecessary browser startups.
+
+Performance
+
+If the HTML template is identical except for tag replacements, optimize the rendering pipeline so that only tag values change while reusing the same loaded template and browser resources whenever possible.
+
+UI
+
+Display two separate progress indicators:
+
+Attachment Preparation
+
+* Preparing 327 / 1000
+
+Email Sending
+
+* Sent 112 / 1000
+
+Do not combine these into one progress bar.
+
+Completion
+
+Only mark the campaign as “Completed” after:
+
+* Every attachment has been prepared.
+* Every email has been sent or permanently failed.
+* Temporary files have been cleaned up.
+* Background tasks have finished.
+* Logs have been written.
+
+Diagnostics
+
+Record timing for:
+
+* Browser startup
+* Tag replacement
+* HTML rendering
+* PDF generation
+* SMTP sending
+
+This will help identify future bottlenecks and ensure the optimized pipeline is performing correctly.
