@@ -63,6 +63,8 @@ async function getBrowser(): Promise<Browser> {
       _browser = null;
       _browserLaunching = null;
     });
+    const version = await browser.version();
+    console.log(`[puppeteer] Browser launched — ${version} at ${executablePath}`);
     _browser = browser;
     _browserLaunching = null;
     return browser;
