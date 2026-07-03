@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: gmail
+    description: Gmail API operations
 paths:
   /healthz:
     get:
@@ -24,6 +26,201 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /gmail/credentials:
+    post:
+      operationId: uploadCredentials
+      tags: [gmail]
+      summary: Upload Google OAuth credentials JSON
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CredentialsInput"
+      responses:
+        "200":
+          description: Credentials saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationResult"
+        "400":
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResult"
+
+  /gmail/auth/start:
+    get:
+      operationId: startAuth
+      tags: [gmail]
+      summary: Start OAuth flow, returns auth URL
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Auth URL generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthStartResult"
+        "400":
+          description: No credentials loaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResult"
+
+  /gmail/auth/exchange:
+    post:
+      operationId: exchangeAuthCode
+      tags: [gmail]
+      summary: Exchange an OAuth authorization code for tokens
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthCodeInput"
+      responses:
+        "200":
+          description: Tokens exchanged and persisted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationResult"
+        "400":
+          description: Missing code or credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResult"
+        "500":
+          description: Exchange failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResult"
+
+  /gmail/auth/status:
+    get:
+      operationId: getAuthStatus
+      tags: [gmail]
+      summary: Get current authentication status
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Auth status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthStatus"
+
+  /gmail/auth/logout:
+    delete:
+      operationId: logout
+      tags: [gmail]
+      summary: Clear stored token
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Logged out
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationResult"
+
+  /gmail/token-info:
+    get:
+      operationId: getTokenInfo
+      tags: [gmail]
+      summary: Get token info including email and scopes
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Token information
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenInfo"
+        "401":
+          description: Not authenticated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResult"
+
+  /gmail/test:
+    get:
+      operationId: testConnection
+      tags: [gmail]
+      summary: Test Gmail API connection
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Connection test result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TestResult"
+
+  /gmail/send:
+    post:
+      operationId: sendEmail
+      tags: [gmail]
+      summary: Send an email via Gmail API
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmailInput"
+      responses:
+        "200":
+          description: Email sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResult"
+        "401":
+          description: Not authenticated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResult"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +231,199 @@ components:
       required:
         - status
 
+    CredentialsInput:
+      type: object
+      properties:
+        workspaceId:
+          type: string
+          description: Identifies which workspace's credentials store to write to
+        credentials:
+          type: object
+          description: Raw Google OAuth credentials JSON content
+      required:
+        - workspaceId
+        - credentials
+
+    AuthCodeInput:
+      type: object
+      properties:
+        workspaceId:
+          type: string
+          description: Identifies which workspace's token store to write to
+        code:
+          type: string
+          description: OAuth authorization code returned by Google
+      required:
+        - workspaceId
+        - code
+
+    EmailInput:
+      type: object
+      properties:
+        workspaceId:
+          type: string
+          description: Identifies which workspace's Gmail connection to send with
+        from:
+          type: string
+        displayName:
+          type: string
+          description: Optional sender display name shown in the From header
+        to:
+          type: string
+        subject:
+          type: string
+        body:
+          type: string
+        attachmentBase64:
+          type: string
+          description: Optional base64-encoded PDF attachment content
+        attachmentFilename:
+          type: string
+          description: Filename for the optional PDF attachment (defaults to document.pdf)
+      required:
+        - from
+        - to
+        - subject
+        - body
+
+    OperationResult:
+      type: object
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogEntry"
+      required:
+        - success
+        - message
+        - logs
+
+    ErrorResult:
+      type: object
+      properties:
+        error:
+          type: string
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogEntry"
+      required:
+        - error
+        - logs
+
+    AuthStartResult:
+      type: object
+      properties:
+        authUrl:
+          type: string
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogEntry"
+      required:
+        - authUrl
+        - logs
+
+    AuthStatus:
+      type: object
+      properties:
+        authenticated:
+          type: boolean
+        hasCredentials:
+          type: boolean
+        email:
+          type: ["string", "null"]
+        expiresAt:
+          type: ["string", "null"]
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogEntry"
+      required:
+        - authenticated
+        - hasCredentials
+        - logs
+
+    TokenInfo:
+      type: object
+      properties:
+        email:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        expiresAt:
+          type: ["string", "null"]
+        tokenType:
+          type: ["string", "null"]
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogEntry"
+      required:
+        - email
+        - scopes
+        - logs
+
+    TestResult:
+      type: object
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+        details:
+          type: object
+          properties:
+            email:
+              type: string
+            messagesTotal:
+              type: ["integer", "null"]
+          required:
+            - email
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogEntry"
+      required:
+        - success
+        - message
+        - logs
+
+    SendResult:
+      type: object
+      properties:
+        success:
+          type: boolean
+        messageId:
+          type: ["string", "null"]
+        httpStatus:
+          type: integer
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogEntry"
+      required:
+        - success
+        - httpStatus
+        - logs
+
+    LogEntry:
+      type: object
+      properties:
+        level:
+          type: string
+          enum: [info, success, error, warning, debug]
+        message:
+          type: string
+        timestamp:
+          type: string
+      required:
+        - level
+        - message
+        - timestamp

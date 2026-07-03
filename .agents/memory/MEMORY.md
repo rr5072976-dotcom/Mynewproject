@@ -1,0 +1,2 @@
+- [Puppeteer in api-server](puppeteer-api-server.md) — executablePath() is async in v25; waitUntil "networkidle0" is invalid, use "domcontentloaded".
+- [OAuth state param pattern](oauth-state-pattern.md) — workspaceId is passed through OAuth state param so the /callback page can include it in the exchange request.
