@@ -169,6 +169,10 @@ export function Home() {
   const nextWorkspaceIdRef = useRef(2);
 
   const addWorkspace = () => {
+    if (workspaces.length >= 5) {
+      toast({ title: "Maximum 5 workspaces allowed", variant: "destructive" });
+      return;
+    }
     const nextId = nextWorkspaceIdRef.current++;
     setWorkspaces((prev) => [...prev, { id: nextId, name: `Workspace ${nextId}` }]);
     setComposeByWorkspace((prev) => ({ ...prev, [nextId]: defaultCompose() }));
@@ -745,9 +749,11 @@ export function Home() {
             )}
           </div>
         ))}
-        <button onClick={addWorkspace} className="px-2 h-7 text-xs text-muted-foreground hover:text-foreground flex items-center gap-1">
-          <Plus className="w-3 h-3" /> Add Tab
-        </button>
+        {workspaces.length < 5 && (
+          <button onClick={addWorkspace} className="px-2 h-7 text-xs text-muted-foreground hover:text-foreground flex items-center gap-1">
+            <Plus className="w-3 h-3" /> Add Tab
+          </button>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto">
