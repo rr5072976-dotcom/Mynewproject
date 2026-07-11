@@ -16,8 +16,13 @@ import { execSync } from "child_process";
 import puppeteer, { type Browser, type Page } from "puppeteer";
 import { randomUUID } from "crypto";
 import os from "os";
+import { requireAuth } from "../middlewares/auth.js";
 
 const router: Router = Router();
+
+// All gmail routes require a valid app session — this also ensures req.user is populated
+// so we can scope credentials/tokens per user below.
+router.use(requireAuth);
 
 // ---------------------------------------------------------------------------
 // Puppeteer browser singleton — shared across all PDF requests
@@ -255,6 +260,16 @@ function getWorkspaceId(req: Request): string | null {
 }
 
 /**
+ * Returns a user-scoped storage key: "u{userId}-w{workspaceId}".
+ * Credentials and tokens are stored under this key so that different
+ * app users can never read or overwrite each other's data, even if
+ * they happen to use the same workspace tab number.
+ */
+function getStorageKey(req: Request, workspaceId: string): string {
+  return `u${req.user!.id}-w${sanitizeWorkspaceId(workspaceId)}`;
+}
+
+/**
  * Create a configured Google OAuth2 client from credentials.
  * Supports both "web" and "installed" credential types.
  * Pass redirectUriOverride to use a specific redirect URI instead of redirect_uris[0].
@@ -340,9 +355,10 @@ router.post("/credentials", (req: Request, res: Response) => {
     );
 
     ensureStorageDir();
-    const credentialsFile = credentialsFilePath(workspaceId);
+    const storageKey = getStorageKey(req, workspaceId);
+    const credentialsFile = credentialsFilePath(storageKey);
     fs.writeFileSync(credentialsFile, JSON.stringify(credentials, null, 2), "utf-8");
-    logs.push(log("success", `Credentials saved to ${credentialsFile}`));
+    logs.push(log("success", `Credentials saved (user-scoped)`));
 
     res.json({ success: true, message: "Credentials loaded successfully", logs });
   } catch (err) {
@@ -369,7 +385,7 @@ router.get("/auth/start", (req: Request, res: Response) => {
     }
     logs.push(log("info", `Workspace: ${workspaceId}`));
 
-    const credentials = loadCredentials(workspaceId);
+    const credentials = loadCredentials(getStorageKey(req, workspaceId));
     if (!credentials) {
       logs.push(log("error", "No credentials file found on disk"));
       res.status(400).json({ error: "No credentials loaded. Upload credentials first.", logs });
@@ -425,7 +441,8 @@ router.post("/auth/exchange", async (req: Request, res: Response) => {
 
     logs.push(log("info", "Frontend delivered authorization code — starting token exchange"));
 
-    const credentials = loadCredentials(workspaceId);
+    const storageKey = getStorageKey(req, workspaceId);
+    const credentials = loadCredentials(storageKey);
     if (!credentials) {
       logs.push(log("error", "No credentials found on server"));
       res.status(400).json({ success: false, error: "No credentials loaded. Upload credentials first.", logs });
@@ -494,14 +511,14 @@ router.post("/auth/exchange", async (req: Request, res: Response) => {
 
     // Merge with any existing token — preserve refresh_token if new response omits it
     ensureStorageDir();
-    const existing = loadToken(workspaceId) as Record<string, unknown> | null;
+    const existing = loadToken(storageKey) as Record<string, unknown> | null;
     const merged = { ...(existing ?? {}), ...(tokens as Record<string, unknown>) };
     if (!tokens.refresh_token && existing?.refresh_token) {
       merged.refresh_token = existing.refresh_token;
       logs.push(log("info", "Preserved existing refresh_token (not returned in this exchange)"));
     }
 
-    fs.writeFileSync(tokenFilePath(workspaceId), JSON.stringify(merged, null, 2), "utf-8");
+    fs.writeFileSync(tokenFilePath(storageKey), JSON.stringify(merged, null, 2), "utf-8");
     logs.push(log("success", "Token persisted to disk — you are now authenticated."));
 
     res.json({ success: true, logs });
@@ -532,10 +549,11 @@ router.get("/auth/status", (req: Request, res: Response) => {
       return;
     }
 
-    const hasCredentials = fs.existsSync(credentialsFilePath(workspaceId));
+    const storageKey = getStorageKey(req, workspaceId);
+    const hasCredentials = fs.existsSync(credentialsFilePath(storageKey));
     logs.push(log(hasCredentials ? "info" : "warning", `Credentials file: ${hasCredentials ? "found" : "not found"}`));
 
-    const token = loadToken(workspaceId) as { access_token?: string; expiry_date?: number } | null;
+    const token = loadToken(storageKey) as { access_token?: string; expiry_date?: number } | null;
     const hasToken = !!token?.access_token;
     logs.push(log(hasToken ? "info" : "warning", `Token file: ${hasToken ? "found" : "not found"}`));
 
@@ -578,7 +596,7 @@ router.delete("/auth/logout", (req: Request, res: Response) => {
       return;
     }
 
-    const tokenFile = tokenFilePath(workspaceId);
+    const tokenFile = tokenFilePath(getStorageKey(req, workspaceId));
     if (fs.existsSync(tokenFile)) {
       fs.unlinkSync(tokenFile);
       logs.push(log("success", "Token file deleted from disk"));
@@ -610,14 +628,15 @@ router.get("/token-info", async (req: Request, res: Response) => {
       return;
     }
 
-    const credentials = loadCredentials(workspaceId);
+    const storageKey = getStorageKey(req, workspaceId);
+    const credentials = loadCredentials(storageKey);
     if (!credentials) {
       logs.push(log("error", "No credentials found on disk"));
       res.status(401).json({ error: "No credentials loaded. Upload credentials first.", logs });
       return;
     }
 
-    const token = loadToken(workspaceId);
+    const token = loadToken(storageKey);
     if (!token) {
       logs.push(log("error", "No token found on disk — user must authenticate first"));
       res.status(401).json({ error: "Not authenticated. Please sign in first.", logs });
@@ -678,14 +697,15 @@ router.get("/test", async (req: Request, res: Response) => {
       return;
     }
 
-    const credentials = loadCredentials(workspaceId);
+    const storageKey = getStorageKey(req, workspaceId);
+    const credentials = loadCredentials(storageKey);
     if (!credentials) {
       logs.push(log("error", "No credentials found"));
       res.json({ success: false, message: "No credentials loaded. Upload credentials first.", logs });
       return;
     }
 
-    const token = loadToken(workspaceId);
+    const token = loadToken(storageKey);
     if (!token) {
       logs.push(log("error", "No token found — user must authenticate first"));
       res.json({ success: false, message: "Not authenticated. Please sign in first.", logs });
@@ -769,14 +789,15 @@ router.post("/send", async (req: Request, res: Response) => {
       logs.push(log("info", `Attachment: ${attachmentFilename || "document.pdf"} (${attachmentBase64.length} base64 chars)`));
     }
 
-    const credentials = loadCredentials(workspaceId);
+    const storageKey = getStorageKey(req, workspaceId);
+    const credentials = loadCredentials(storageKey);
     if (!credentials) {
       logs.push(log("error", "No credentials found on disk"));
       res.status(401).json({ error: "No credentials loaded. Upload credentials first.", logs });
       return;
     }
 
-    const token = loadToken(workspaceId);
+    const token = loadToken(storageKey);
     if (!token) {
       logs.push(log("error", "No token found — please authenticate first"));
       res.status(401).json({ error: "Not authenticated. Please sign in first.", logs });
@@ -955,6 +976,7 @@ interface CampaignRecipient {
 interface Campaign {
   id: string;
   workspaceId: string;
+  storageKey: string;   // user-scoped: "u{userId}-w{workspaceId}"
   stage: CampaignStage;
   recipients: CampaignRecipient[];
   prepDone: number;
@@ -1054,9 +1076,9 @@ async function runCampaign(campaign: Campaign): Promise<void> {
   _ssePush(campaign, { type: "stage", stage: "sending", total });
   _campaignLog(campaign, "info", "Stage 2: Sending emails…");
 
-  const credentials = loadCredentials(campaign.workspaceId);
+  const credentials = loadCredentials(campaign.storageKey);
   if (!credentials) throw new Error("No credentials found — upload credentials first");
-  const token = loadToken(campaign.workspaceId);
+  const token = loadToken(campaign.storageKey);
   if (!token) throw new Error("Not authenticated — sign in with Google first");
 
   const oauth2Client = createOAuth2Client(credentials);
@@ -1195,6 +1217,7 @@ router.post("/campaign/start", async (req: Request, res: Response) => {
     if (!subject?.trim()) { res.status(400).json({ error: "subject is required" }); return; }
     if (!rawRecipients?.length) { res.status(400).json({ error: "recipients array is required" }); return; }
 
+    const storageKey = getStorageKey(req, workspaceId);
     const id = randomUUID();
     const tmpDir = path.join(os.tmpdir(), `campaign-${id}`);
     if (pdfHtml?.trim()) fs.mkdirSync(tmpDir, { recursive: true });
@@ -1233,7 +1256,7 @@ router.post("/campaign/start", async (req: Request, res: Response) => {
     });
 
     const campaign: Campaign = {
-      id, workspaceId, stage: "preparing", recipients,
+      id, workspaceId, storageKey, stage: "preparing", recipients,
       prepDone: 0, prepFailed: 0, sendDone: 0, sendFailed: 0,
       logs: [], sseListeners: new Set(), tmpDir, pdfHtml: pdfHtml ?? "", from,
     };

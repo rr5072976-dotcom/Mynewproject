@@ -35,9 +35,13 @@ export function OAuthCallback() {
       return;
     }
 
+    const appToken = localStorage.getItem("app_token");
     fetch("/api/gmail/auth/exchange", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(appToken ? { Authorization: `Bearer ${appToken}` } : {}),
+      },
       body: JSON.stringify({ code, workspaceId }),
     })
       .then((r) => r.json())

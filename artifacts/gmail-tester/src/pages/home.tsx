@@ -555,9 +555,13 @@ export function Home() {
     setSendProgress({ done: 0, failed: 0, total: recipients.length });
 
     try {
+      const appToken = localStorage.getItem("app_token");
       const res = await fetch("/api/gmail/campaign/start", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(appToken ? { Authorization: `Bearer ${appToken}` } : {}),
+        },
         body: JSON.stringify({
           workspaceId,
           from: authEmail,
