@@ -1,0 +1,83 @@
+Add a secure authentication system to my web application with two roles: Admin and User.
+
+Admin Login
+
+Create a login page that appears when anyone opens the application.
+
+Default Admin Credentials
+
+* Username: Black4824
+* Password: 4824
+
+After a successful admin login, redirect to an Admin Dashboard.
+
+Admin Dashboard Features
+
+The admin should have full access to the application and be able to:
+
+* Access every feature in the web app.
+* Create new user accounts.
+* Edit existing user accounts.
+* Delete user accounts.
+* Reset user passwords.
+* Enable or disable user accounts.
+* View a list of all registered users.
+* Log out securely.
+
+User Accounts
+
+The admin should be able to create user credentials consisting of:
+
+* Username
+* Password
+
+When a user logs in with those credentials, they should be redirected to the normal application dashboard.
+
+User Permissions
+
+Regular users should:
+
+* Only have access to the application’s normal features.
+* Not be able to access the admin dashboard.
+* Not be able to create, edit, or delete users.
+* Be prevented from accessing admin routes directly.
+
+Security Requirements
+
+* Store passwords securely using a strong hashing algorithm (e.g. bcrypt), never in plain text.
+* Use secure session or JWT authentication.
+* Protect all admin routes with role-based authorization.
+* Automatically redirect unauthenticated users to the login page.
+* Add a Logout button that destroys the session/token.
+* Show an “Invalid username or password” message for failed logins.
+* Prevent users from accessing restricted pages without permission.
+
+UI
+
+* Create a clean, modern login page.
+* Center the login card on the screen.
+* Include Username and Password fields.
+* Add a “Login” button.
+* Show a loading indicator while logging in.
+* Display clear error messages.
+
+Database
+
+Create a users table with at least:
+
+* id
+* username (unique)
+* password_hash
+* role (admin/user)
+* status (active/disabled)
+* created_at
+
+Seed the database with the default admin account:
+
+* Username: Black4824
+* Password: 4824
+* Role: admin
+
+If no admin account exists, create it automatically on first startup.
+
+Ensure the authentication system is fully integrated with the existing application without breaking any current features.

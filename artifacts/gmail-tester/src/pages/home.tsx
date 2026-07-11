@@ -1,4 +1,6 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import { useLocation } from "wouter";
+import { useAuth } from "@/context/auth-context";
 
 import {
   useGetAuthStatus,
@@ -41,6 +43,7 @@ import {
   KeyRound,
   Eye,
   X,
+  LogOut,
 } from "lucide-react";
 
 // Helper to extract logs from any API response or error
@@ -132,6 +135,8 @@ function randomAmount(): string {
 
 export function Home() {
   const { toast } = useToast();
+  const { user: appUser, logout: appLogout } = useAuth();
+  const [, navigateTo] = useLocation();
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [isPolling, setIsPolling] = useState(false);
@@ -715,10 +720,18 @@ export function Home() {
             {isPolling ? "Waiting for Auth..." : "Sign In with Google"}
           </Button>
           {isAuth && (
-            <Button size="icon" variant="ghost" onClick={() => logout.mutate({ params: { workspaceId } })} disabled={logout.isPending} title="Sign out" className="h-8 w-8">
+            <Button size="icon" variant="ghost" onClick={() => logout.mutate({ params: { workspaceId } })} disabled={logout.isPending} title="Sign out from Google" className="h-8 w-8">
               <PowerOff className="w-4 h-4" />
             </Button>
           )}
+          {appUser?.role === "admin" && (
+            <Button size="sm" variant="outline" className="h-8 text-xs gap-1.5" onClick={() => navigateTo("/admin")}>
+              Admin
+            </Button>
+          )}
+          <Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground hover:text-foreground" title="Sign out of app" onClick={() => { appLogout(); navigateTo("/login"); }}>
+            <LogOut className="w-4 h-4" />
+          </Button>
         </div>
       </header>
 
