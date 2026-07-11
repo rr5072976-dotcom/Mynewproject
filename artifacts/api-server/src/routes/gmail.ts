@@ -57,13 +57,18 @@ async function getBrowser(): Promise<Browser> {
     const browser = await puppeteer.launch({
       executablePath,
       headless: true,
+      timeout: 60000,
       args: [
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-gpu",
         "--disable-dev-shm-usage",
         "--disable-software-rasterizer",
-        "--single-process",
+        "--no-zygote",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-default-apps",
+        "--mute-audio",
       ],
     });
     browser.on("disconnected", () => {

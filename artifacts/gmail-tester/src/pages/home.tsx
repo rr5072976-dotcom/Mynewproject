@@ -585,7 +585,8 @@ export function Home() {
       // Close any stale SSE connection before opening a new one
       eventSourceRef.current?.close();
 
-      const es = new EventSource(`/api/gmail/campaign/${campaignId}/stream`);
+      const sseToken = localStorage.getItem("app_token") ?? "";
+      const es = new EventSource(`/api/gmail/campaign/${campaignId}/stream?token=${encodeURIComponent(sseToken)}`);
       eventSourceRef.current = es;
 
       es.onmessage = (e) => {

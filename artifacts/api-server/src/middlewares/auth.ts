@@ -19,14 +19,22 @@ declare global {
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  // Primary: Authorization: Bearer <token> header.
+  // Fallback: ?token= query param — needed for SSE (EventSource doesn't support custom headers).
   const header = req.headers.authorization;
-  if (!header?.startsWith("Bearer ")) {
+  let rawToken: string | null = null;
+  if (header?.startsWith("Bearer ")) {
+    rawToken = header.slice(7);
+  } else if (typeof req.query.token === "string" && req.query.token) {
+    rawToken = req.query.token;
+  }
+
+  if (!rawToken) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
-  const token = header.slice(7);
   try {
-    const payload = jwt.verify(token, JWT_SECRET) as AuthUser;
+    const payload = jwt.verify(rawToken, JWT_SECRET) as AuthUser;
     req.user = payload;
     next();
   } catch {
